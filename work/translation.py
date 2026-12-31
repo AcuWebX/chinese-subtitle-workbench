@@ -86,6 +86,12 @@ def chinese_candidate(text):
 def vocalization(text):
     # Only map an isolated, explicitly transcribed interjection.
     key = text.casefold().strip(" .!?,…，。！？~～")
+    if key in {"uh", "um", "umm", "erm", "hm", "hmm", "mm", "mmm"}:
+        return "嗯……"
+    if key in {"ah", "aah", "haa", "haah"}:
+        return "啊……"
+    if key in {"oh", "ooh"}:
+        return "哦……"
     if re.fullmatch(r"h?m{2,}", key):
         return "嗯……"
     if re.fullmatch(r"a+h+", key):
