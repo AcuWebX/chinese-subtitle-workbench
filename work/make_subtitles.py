@@ -1,9 +1,7 @@
 import json
 import re
-import time
 from pathlib import Path
-
-from deep_translator import GoogleTranslator
+from work.translation import translate_groups
 
 
 MAX_DURATION = 5.5
@@ -58,18 +56,11 @@ def wrap_chinese(text):
 
 
 data = json.loads(Path("work/transcript_ru.json").read_text(encoding="utf-8"))
-translator = GoogleTranslator(source="ru", target="zh-CN")
-cues = []
-for index, words in enumerate(make_cues(data["segments"]), start=1):
-    source = " ".join(word["text"] for word in words)
-    try:
-        translated = translator.translate(source)
-    except Exception as error:
-        print(f"Translation failed for cue {index}: {error}")
-        translated = source
-    cues.append({"start": words[0]["start"], "end": words[-1]["end"], "text": wrap_chinese(translated)})
-    print(f"{index}/{len(cues)}", flush=True)
-    time.sleep(0.12)
+cues, _ = translate_groups(
+    [{"start": words[0]["start"], "end": words[-1]["end"],
+      "text": " ".join(word["text"] for word in words)}
+     for words in make_cues(data["segments"])],
+    "ru", "auto", print)
 
 srt = []
 ass = [

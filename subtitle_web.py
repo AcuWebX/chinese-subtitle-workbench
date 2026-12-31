@@ -1,132 +1,241 @@
 import json
-import mimetypes
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import uuid
-from email import policy
-from email.parser import BytesParser
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from multipart import MultipartError, MultipartSegment, PushMultipartParser, parse_options_header
 
 ROOT = Path(__file__).parent.resolve()
 UPLOADS = ROOT / "web_uploads"
-UPLOADS.mkdir(exist_ok=True)
-PYTHON = ROOT / "work" / ".venv" / "Scripts" / "python.exe"
+PYTHON = Path(sys.executable)
+if PYTHON.name.lower() == "pythonw.exe":
+    PYTHON = PYTHON.with_name("python.exe")
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+EXTENSIONS = {".mp4", ".mkv", ".mov", ".m4v", ".avi"}
+LANGUAGES = {"", "en", "ru", "zh", "ja", "ko", "fr", "de", "es", "pt", "it", "cs", "nl"}
 jobs = {}
+lock = threading.Lock()
+queue = ThreadPoolExecutor(max_workers=1)
 
 
-def worker(job_id, source):
-    job = jobs[job_id]
-    job["status"] = "processing"
-    job["message"] = "正在识别和翻译音频..."
+def desktop_path():
+    if os.name == "nt":
+        import ctypes
+        path = ctypes.create_unicode_buffer(32768)
+        if ctypes.windll.shell32.SHGetFolderPathW(None, 0x10, None, 0, path) == 0 and path.value:
+            return Path(path.value)
+    return Path.home() / "Desktop"
+
+
+def update(job_id, **changes):
+    with lock:
+        jobs[job_id].update(changes)
+
+
+def worker(job_id, source, desired, language, profile, mode):
+    report = {"status": "error", "message": "处理未完成"}
+    stage = "准备识别"
+    update(job_id, status="processing", message=stage)
     try:
-        # The production pipeline is reused so the web UI keeps the same subtitle rules.
-        original = Path(job["filename"])
-        output_dir = Path(job.get("output_dir") or (Path.home() / "Desktop"))
-        output_dir.mkdir(parents=True, exist_ok=True)
-        desired = output_dir / f"{original.stem}_中文字幕{original.suffix}"
-        command = [str(PYTHON), str(ROOT / "work" / "web_worker.py"), str(source), str(desired)]
-        process = subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
-        for line in process.stdout:
-            job["message"] = line.strip()[-160:]
-        code = process.wait()
-        if code:
-            raise RuntimeError(f"处理失败，退出码 {code}")
-        job["status"] = "done"
-        job["message"] = "已完成"
-        job["output"] = str(desired)
-    except Exception as error:
-        job["status"] = "error"
-        job["message"] = str(error)
+        command = [str(PYTHON), "-X", "utf8", "-m", "work.web_worker",
+                   str(source), str(desired), language, profile, mode]
+        result = error = None
+        with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              creationflags=NO_WINDOW, text=True, encoding="utf-8", errors="replace") as process:
+            for line in process.stdout:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                if "message" in event:
+                    stage = event["message"]
+                    update(job_id, message=stage)
+                elif "error" in event:
+                    error = event["error"]
+                elif "result" in event:
+                    result = event["result"]
+        if error:
+            report["message"] = error
+        elif process.returncode or not result:
+            report["message"] = f"{stage} 时进程中止（{process.returncode}）。请重新运行 DEPLOY.cmd 检查依赖。"
+        elif all(Path(result[key]).is_file() for key in ("output", "subtitle")):
+            report = dict(status="done", message="已完成", **result)
+        else:
+            report["message"] = "成品文件未找到，请检查输出目录。"
+    except OSError as exc:
+        report["message"] = f"无法启动处理程序（{type(exc).__name__}），请重新部署。"
+    finally:
+        try:
+            source.unlink(missing_ok=True)
+            source.parent.rmdir()
+        except OSError:
+            report["message"] += "，请稍后清理任务缓存"
+        update(job_id, **report)
+
+
+def receive_video(stream, headers, folder, files):
+    length = int(headers.get("Content-Length", "0"))
+    media, params = parse_options_header(headers.get("Content-Type", ""))
+    if length <= 0 or media != "multipart/form-data" or not params.get("boundary"):
+        raise ValueError("没有收到视频，请重新选择。")
+    parser = PushMultipartParser(params["boundary"], content_length=length, max_segment_count=5)
+    fields, filename, source = {}, None, None
+    name = None
+    for event in parser.parse_blocking(stream.read, chunk_size=256 * 1024):
+        if isinstance(event, MultipartSegment):
+            name = event.name
+            if name == "video" and not filename and event.filename:
+                filename = Path(event.filename).name
+                ext = Path(filename).suffix.lower()
+                if ext not in EXTENSIONS:
+                    raise ValueError("请选择 MP4、MKV、MOV、M4V 或 AVI 视频。")
+                source = folder / ("input" + ext)
+                output = files.enter_context(source.open("xb"))
+            elif name in {"output_dir", "language", "profile", "mode"}:
+                field = bytearray()
+            else:
+                raise ValueError("上传内容格式错误。")
+        elif event is None:
+            if name == "video":
+                output.close()
+            else:
+                fields[name] = field.decode("utf-8")
+        elif name == "video":
+            output.write(event)
+        else:
+            if len(field) + len(event) > 32768:
+                raise ValueError("保存路径过长。")
+            field.extend(event)
+    if not source or not source.stat().st_size:
+        raise ValueError("没有收到有效视频。")
+    language = fields.get("language", "")
+    profile, mode = fields.get("profile", "enhanced"), fields.get("mode", "auto")
+    if language not in LANGUAGES or profile not in {"enhanced", "fast"} or mode not in {"auto", "local"}:
+        raise ValueError("识别或翻译选项无效，请刷新网页。")
+    output_dir = Path(fields.get("output_dir") or desktop_path()).resolve()
+    if output_dir.is_relative_to(UPLOADS.resolve()):
+        raise ValueError("请把成品保存到缓存目录以外。")
+    desired = output_dir / f"{Path(filename).stem}_中文字幕{Path(filename).suffix}"
+    return filename, source, desired, language, profile, mode
 
 
 class Handler(BaseHTTPRequestHandler):
+    def log_request(self, code="-", size="-"):
+        # No per-poll logging (the Windows background launcher has no console).
+        pass
+
+    def log_message(self, fmt, *args):
+        if sys.stderr is not None:
+            super().log_message(fmt, *args)
+
     def send_json(self, data, status=200):
-        payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.respond(json.dumps(data, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8", status)
+
+    def respond(self, body, media, status=200):
         self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Content-Type", media)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(payload)
+        self.wfile.write(body)
 
     def do_GET(self):
-        request_path = self.path.split("?", 1)[0]
-        if request_path == "/":
-            body = (ROOT / "subtitle_web.html").read_bytes()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-            return
-        if request_path in ("/logo.webp", "/favicon.ico"):
-            asset = "favicon.ico" if request_path == "/favicon.ico" else "logo.webp"
-            body = (ROOT / asset).read_bytes()
-            self.send_response(200)
-            self.send_header("Content-Type", "image/x-icon" if asset.endswith(".ico") else "image/webp")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-            return
-        if request_path.startswith("/api/jobs/"):
-            job_id = request_path.rsplit("/", 1)[-1]
-            self.send_json(jobs.get(job_id, {"status": "missing"}))
-            return
-        self.send_error(404)
+        path = self.path.split("?", 1)[0]
+        assets = {"/": ("subtitle_web.html", "text/html; charset=utf-8"),
+                  "/logo.webp": ("logo.webp", "image/webp"), "/favicon.ico": ("favicon.ico", "image/x-icon")}
+        if path in assets:
+            filename, media = assets[path]
+            self.respond((ROOT / filename).read_bytes(), media)
+        elif path == "/api/version":
+            self.send_json({"app": "subtitle-workbench", "version": 2})
+        elif path == "/api/jobs":
+            with lock:
+                snapshot = {key: dict(job) for key, job in jobs.items()}
+            self.send_json(snapshot)
+        elif path.startswith("/api/jobs/"):
+            with lock:
+                snapshot = dict(jobs.get(path.rsplit("/", 1)[-1], {"status": "missing"}))
+            self.send_json(snapshot)
+        else:
+            self.send_error(404)
 
     def do_POST(self):
+        if self.headers.get("Origin") not in (None, f"http://127.0.0.1:{self.server.server_port}",
+                                              f"http://localhost:{self.server.server_port}"):
+            self.send_error(403)
+            return
         if self.path == "/api/select-folder":
-            result = subprocess.run([str(PYTHON), str(ROOT / "choose_folder.py")], capture_output=True, text=True, encoding="utf-8", errors="replace")
-            # Some Python environments print cache warnings; the chooser path is the final line.
-            selected = result.stdout.strip().splitlines()[-1].strip() if result.stdout.strip() else ""
-            if selected and not Path(selected).is_dir():
-                selected = ""
-            self.send_json({"path": selected})
-            return
-        if self.path == "/api/cleanup":
-            removed = 0
-            for path in UPLOADS.iterdir():
-                if path.is_file():
-                    path.unlink()
-                    removed += 1
-                elif path.is_dir():
-                    shutil.rmtree(path)
-                    removed += 1
-            UPLOADS.mkdir(exist_ok=True)
-            jobs.clear()
-            self.send_json({"removed": removed})
-            return
-        if self.path != "/api/upload":
+            result = subprocess.run([str(PYTHON), "-X", "utf8", str(ROOT / "choose_folder.py"), "--output"],
+                                    creationflags=NO_WINDOW, capture_output=True, text=True, encoding="utf-8", errors="replace")
+            selected = result.stdout.strip()
+            if result.returncode:
+                self.send_json({"error": "无法打开文件夹选择框，请检查 Python 是否安装 Tk。"}, 500)
+            else:
+                self.send_json({"path": selected if selected and Path(selected).is_dir() else ""})
+        elif self.path == "/api/cleanup":
+            self.cleanup()
+        elif self.path == "/api/upload":
+            self.upload()
+        elif self.path.startswith("/api/reveal/"):
+            with lock:
+                job = jobs.get(self.path.rsplit("/", 1)[-1], {})
+                path = job.get("output") if job.get("status") == "done" else None
+            if not path or not Path(path).is_file():
+                self.send_json({"error": "成品已被移动或删除。"}, 404)
+            else:
+                os.startfile(str(Path(path).parent))
+                self.send_json({"ok": True})
+        else:
             self.send_error(404)
-            return
-        length = int(self.headers.get("Content-Length", "0"))
-        body = self.rfile.read(length)
-        envelope = (f"Content-Type: {self.headers.get('Content-Type', '')}\r\nMIME-Version: 1.0\r\n\r\n").encode() + body
-        message = BytesParser(policy=policy.default).parsebytes(envelope)
-        fields = {}
-        for part in message.iter_parts():
-            disposition = part.get("Content-Disposition", "")
-            name = part.get_param("name", header="content-disposition")
-            if not name:
-                continue
-            fields[name] = {"filename": part.get_filename(), "data": part.get_payload(decode=True) or b""}
-        item = fields.get("video")
-        if not item or not item.get("filename"):
-            self.send_json({"error": "没有收到视频文件"}, 400)
-            return
-        filename = Path(item["filename"]).name
-        source = UPLOADS / f"{uuid.uuid4().hex}_{filename}"
-        with source.open("wb") as stream:
-            stream.write(item["data"])
+
+    def upload(self):
         job_id = uuid.uuid4().hex
-        output_dir = fields.get("output_dir", {}).get("data", b"").decode("utf-8", "replace").strip()
-        jobs[job_id] = {"status": "queued", "message": "已加入队列", "filename": filename, "output_dir": output_dir}
-        threading.Thread(target=worker, args=(job_id, source), daemon=True).start()
+        folder = UPLOADS / job_id
+        update_state = {"status": "uploading", "message": "正在接收视频"}
+        with lock:
+            jobs[job_id] = update_state
+        try:
+            folder.mkdir(parents=True)
+            with ExitStack() as files:
+                filename, *args = receive_video(self.rfile, self.headers, folder, files)
+            update(job_id, status="queued", message="等待处理", filename=filename)
+            queue.submit(worker, job_id, *args)
+        except (ValueError, OSError, MultipartError) as exc:
+            shutil.rmtree(folder, ignore_errors=True)
+            with lock:
+                jobs.pop(job_id, None)
+            message = str(exc) if type(exc) is ValueError else "接收失败，请检查磁盘空间和视频文件。"
+            self.send_json({"error": message}, 400)
+            return
         self.send_json({"id": job_id})
+
+    def cleanup(self):
+        with lock:
+            if any(j["status"] not in {"error", "done"} for j in jobs.values()):
+                result, status = {"error": "还有任务在运行，请等全部完成再清理。"}, 409
+            else:
+                try:
+                    removed = len(jobs)
+                    if UPLOADS.is_dir():
+                        for item in UPLOADS.iterdir():
+                            if item.is_symlink() or item.is_file():
+                                item.unlink()
+                            elif item.is_dir():
+                                shutil.rmtree(item)
+                    jobs.clear()
+                    result, status = {"removed": removed}, 200
+                except OSError:
+                    result, status = {"error": "缓存被占用，请稍后再试。"}, 500
+        self.send_json(result, status)
 
 
 if __name__ == "__main__":

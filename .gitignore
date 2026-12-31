@@ -14,3 +14,14 @@ settings.cmd
 install.log
 data/
 *.zip
+.playwright-cli/
+*.srt
+*.ass
+*.mp4
+*.mkv
+*.mov
+*.wav
+*.m4v
+*.avi
+*.pcm
+.subtitle-*/
